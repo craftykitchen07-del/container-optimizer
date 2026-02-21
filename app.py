@@ -21,35 +21,54 @@ import { motion, AnimatePresence } from 'motion/react';
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import Plot from 'react-plotly.js';
-import { Packer, Bin, Item, PackedItem } from './lib/binpacking';
+import { Packer, Bin, Item, PackedItem, PackingResult } from './lib/binpacking';
 
 // Types for CSV data
 interface CSVRow {
-  Item_Code: string;
-  Carton_Count: string;
-  L: string;
-  W: string;
-  H: string;
+  Item_code: string;
+  Carton_count: string;
+  Length: string;
+  Width: string;
+  Height: string;
   Weight: string;
 }
 
+const CONTAINER_TYPES = [
+  {
+    id: '40-standard',
+    name: '40-Foot Standard',
+    width: 244,
+    height: 259,
+    depth: 1219,
+    maxWeight: 26700,
+    minCBM: 59
+  },
+  {
+    id: '40-high-cube',
+    name: '40-Foot High Cube',
+    width: 244,
+    height: 290,
+    depth: 1219,
+    maxWeight: 26500,
+    minCBM: 66
+  }
+];
+
 export default function App() {
   // Container State
-  const [binConfig, setBinConfig] = useState<Bin>({
-    width: 235, // Standard 20ft container internal width (cm)
-    height: 239, // Standard 20ft container internal height (cm)
-    depth: 590,  // Standard 20ft container internal length (cm)
-    maxWeight: 28000 // Standard 20ft container max payload (kg)
-  });
+  const [selectedContainerId, setSelectedContainerId] = useState('40-high-cube');
+  const binConfig = useMemo(() => 
+    CONTAINER_TYPES.find(c => c.id === selectedContainerId) || CONTAINER_TYPES[1]
+  , [selectedContainerId]);
 
   // Items State
   const [items, setItems] = useState<Item[]>([]);
   const [results, setResults] = useState<{
-    packed: PackedItem[];
+    results: PackingResult[];
     unpacked: Item[];
-    totalWeight: number;
-    efficiency: number;
   } | null>(null);
+  
+  const [activeBinIndex, setActiveBinIndex] = useState(0);
 
   const [isPacking, setIsPacking] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -64,20 +83,42 @@ export default function App() {
       skipEmptyLines: true,
       complete: (results) => {
         const parsedItems: Item[] = [];
+        const rejectedItems: string[] = [];
+        
         results.data.forEach((row) => {
-          const count = parseInt(row.Carton_Count) || 1;
+          const count = parseInt(row.Carton_count) || 1;
+          const w = parseFloat(row.Width);
+          const h = parseFloat(row.Height);
+          const d = parseFloat(row.Length);
+          const wt = parseFloat(row.Weight);
+
+          // Constraint: Individual Carton Dimension < Container Dimension * 10%
+          const isTooLarge = 
+            w >= binConfig.width * 0.1 || 
+            h >= binConfig.height * 0.1 || 
+            d >= binConfig.depth * 0.1;
+
+          if (isTooLarge) {
+            rejectedItems.push(row.Item_code);
+            return;
+          }
+
           for (let i = 0; i < count; i++) {
             parsedItems.push({
-              id: `${row.Item_Code}-${i}`,
-              name: row.Item_Code,
-              width: parseFloat(row.W),
-              height: parseFloat(row.H),
-              depth: parseFloat(row.L),
-              weight: parseFloat(row.Weight),
+              id: `${row.Item_code}-${i}-${Math.random().toString(36).substr(2, 5)}`,
+              name: row.Item_code,
+              width: w,
+              height: h,
+              depth: d,
+              weight: wt,
               allowedRotations: [0, 1, 2, 3, 4, 5]
             });
           }
         });
+
+        if (rejectedItems.length > 0) {
+          alert(`Some items were rejected because they exceed 10% of container dimensions: ${Array.from(new Set(rejectedItems)).join(', ')}`);
+        }
         setItems(parsedItems);
       },
       error: (error) => {
@@ -92,12 +133,12 @@ export default function App() {
     if (items.length === 0) return;
     setIsPacking(true);
     
-    // Use setTimeout to allow UI to update before heavy computation
     setTimeout(() => {
       const packer = new Packer(binConfig);
       items.forEach(item => packer.addItem(item));
-      const outcome = packer.pack();
+      const outcome = packer.packAll();
       setResults(outcome);
+      setActiveBinIndex(0);
       setIsPacking(false);
     }, 100);
   };
@@ -106,29 +147,36 @@ export default function App() {
   const exportToExcel = () => {
     if (!results) return;
 
-    const exportData = results.packed.map((item, index) => ({
-      'Sequence': index + 1,
-      'Item Code': item.name,
-      'X (cm)': item.x,
-      'Y (cm)': item.y,
-      'Z (cm)': item.z,
-      'Width (cm)': item.actualWidth,
-      'Height (cm)': item.actualHeight,
-      'Depth (cm)': item.actualDepth,
-      'Weight (kg)': item.weight,
-      'Rotation': item.rotation
-    }));
+    const exportData: any[] = [];
+    results.results.forEach((binResult) => {
+      binResult.packed.forEach((item, index) => {
+        exportData.push({
+          'Container ID': binResult.binId,
+          'Sequence': index + 1,
+          'Item Code': item.name,
+          'X (cm)': item.x,
+          'Y (cm)': item.y,
+          'Z (cm)': item.z,
+          'Width (cm)': item.actualWidth,
+          'Height (cm)': item.actualHeight,
+          'Depth (cm)': item.actualDepth,
+          'Weight (kg)': item.weight,
+          'Rotation': item.rotation
+        });
+      });
+    });
 
     const ws = XLSX.utils.json_to_sheet(exportData);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Loading Sequence');
-    XLSX.writeFile(wb, 'Container_Loading_Sequence.xlsx');
+    XLSX.writeFile(wb, 'Multi_Container_Loading_Sequence.xlsx');
   };
 
   // 3D Visualization Data
   const plotData = useMemo(() => {
-    if (!results) return [];
+    if (!results || !results.results[activeBinIndex]) return [];
 
+    const currentBin = results.results[activeBinIndex];
     const traces: any[] = [];
 
     // Container Outline
@@ -146,12 +194,11 @@ export default function App() {
     });
 
     // Packed Items
-    results.packed.forEach((item, idx) => {
+    currentBin.packed.forEach((item, idx) => {
       const x = [item.x, item.x + item.actualWidth];
       const y = [item.y, item.y + item.actualHeight];
       const z = [item.z, item.z + item.actualDepth];
 
-      // Create a box mesh for each item
       traces.push({
         type: 'mesh3d',
         x: [x[0], x[1], x[1], x[0], x[0], x[1], x[1], x[0]],
@@ -170,7 +217,7 @@ export default function App() {
     });
 
     return traces;
-  }, [results, binConfig]);
+  }, [results, activeBinIndex, binConfig]);
 
   return (
     <div className="min-h-screen bg-[#E4E3E0] text-[#141414] font-sans selection:bg-[#141414] selection:text-[#E4E3E0]">
@@ -216,49 +263,25 @@ export default function App() {
           <section>
             <h2 className="text-xs font-mono uppercase tracking-widest opacity-50 mb-4 flex items-center gap-2">
               <Settings className="w-3 h-3" />
-              Container Config
+              Container Type
             </h2>
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="text-[10px] uppercase font-bold opacity-70">Width (cm)</label>
-                  <input 
-                    type="number" 
-                    value={binConfig.width}
-                    onChange={(e) => setBinConfig({...binConfig, width: parseFloat(e.target.value)})}
-                    className="w-full bg-transparent border-b border-[#141414]/20 focus:border-[#141414] outline-none py-1 font-mono text-sm"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] uppercase font-bold opacity-70">Height (cm)</label>
-                  <input 
-                    type="number" 
-                    value={binConfig.height}
-                    onChange={(e) => setBinConfig({...binConfig, height: parseFloat(e.target.value)})}
-                    className="w-full bg-transparent border-b border-[#141414]/20 focus:border-[#141414] outline-none py-1 font-mono text-sm"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="text-[10px] uppercase font-bold opacity-70">Depth (cm)</label>
-                  <input 
-                    type="number" 
-                    value={binConfig.depth}
-                    onChange={(e) => setBinConfig({...binConfig, depth: parseFloat(e.target.value)})}
-                    className="w-full bg-transparent border-b border-[#141414]/20 focus:border-[#141414] outline-none py-1 font-mono text-sm"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] uppercase font-bold opacity-70">Max Wt (kg)</label>
-                  <input 
-                    type="number" 
-                    value={binConfig.maxWeight}
-                    onChange={(e) => setBinConfig({...binConfig, maxWeight: parseFloat(e.target.value)})}
-                    className="w-full bg-transparent border-b border-[#141414]/20 focus:border-[#141414] outline-none py-1 font-mono text-sm"
-                  />
-                </div>
-              </div>
+            <div className="space-y-3">
+              {CONTAINER_TYPES.map((type) => (
+                <button
+                  key={type.id}
+                  onClick={() => setSelectedContainerId(type.id)}
+                  className={`w-full p-3 text-left border transition-all ${
+                    selectedContainerId === type.id 
+                      ? 'border-[#141414] bg-[#141414] text-[#E4E3E0]' 
+                      : 'border-[#141414]/20 hover:border-[#141414]'
+                  }`}
+                >
+                  <p className="text-xs font-bold">{type.name}</p>
+                  <p className="text-[10px] opacity-70 mt-1">
+                    {type.depth}x{type.width}x{type.height} cm | {type.maxWeight}kg
+                  </p>
+                </button>
+              ))}
             </div>
           </section>
 
@@ -300,24 +323,20 @@ export default function App() {
                 <CheckCircle2 className="w-3 h-3" />
                 Optimization Results
               </h2>
+              <div className="bg-[#141414] text-[#E4E3E0] p-3 rounded-sm">
+                <p className="text-[9px] uppercase opacity-60 mb-1">Containers Required</p>
+                <p className="text-xl font-mono">{results.results.length}</p>
+              </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="bg-[#141414] text-[#E4E3E0] p-3 rounded-sm">
-                  <p className="text-[9px] uppercase opacity-60 mb-1">Efficiency</p>
-                  <p className="text-xl font-mono">{results.efficiency.toFixed(1)}%</p>
+                  <p className="text-[9px] uppercase opacity-60 mb-1">Efficiency (Avg)</p>
+                  <p className="text-xl font-mono">
+                    {(results.results.reduce((acc, r) => acc + r.efficiency, 0) / results.results.length).toFixed(1)}%
+                  </p>
                 </div>
                 <div className="bg-[#141414] text-[#E4E3E0] p-3 rounded-sm">
-                  <p className="text-[9px] uppercase opacity-60 mb-1">Packed</p>
-                  <p className="text-xl font-mono">{results.packed.length}/{items.length}</p>
-                </div>
-              </div>
-              <div className="bg-[#141414] text-[#E4E3E0] p-3 rounded-sm">
-                <p className="text-[9px] uppercase opacity-60 mb-1">Total Weight</p>
-                <p className="text-xl font-mono">{results.totalWeight.toLocaleString()} kg</p>
-                <div className="mt-2 h-1 bg-[#E4E3E0]/20 rounded-full overflow-hidden">
-                  <div 
-                    className="h-full bg-emerald-400" 
-                    style={{ width: `${Math.min(100, (results.totalWeight / binConfig.maxWeight) * 100)}%` }}
-                  />
+                  <p className="text-[9px] uppercase opacity-60 mb-1">Unpacked</p>
+                  <p className="text-xl font-mono">{results.unpacked.length}</p>
                 </div>
               </div>
               
@@ -326,7 +345,7 @@ export default function App() {
                 className="w-full py-3 bg-emerald-600 text-white font-bold text-xs uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-emerald-700 transition-colors"
               >
                 <Download className="w-4 h-4" />
-                Export Sequence
+                Export Full Sequence
               </button>
             </motion.section>
           )}
@@ -334,12 +353,30 @@ export default function App() {
 
         {/* Visualization Area */}
         <div className="lg:col-span-9 flex flex-col">
+          {results && results.results.length > 1 && (
+            <div className="bg-white border-b border-[#141414] p-2 flex gap-2 overflow-x-auto">
+              {results.results.map((bin, idx) => (
+                <button
+                  key={bin.binId}
+                  onClick={() => setActiveBinIndex(idx)}
+                  className={`px-4 py-1 text-[10px] font-mono uppercase border transition-all whitespace-nowrap ${
+                    activeBinIndex === idx 
+                      ? 'bg-[#141414] text-[#E4E3E0] border-[#141414]' 
+                      : 'border-[#141414]/20 hover:border-[#141414]'
+                  }`}
+                >
+                  {bin.binId} ({bin.efficiency.toFixed(0)}%)
+                </button>
+              ))}
+            </div>
+          )}
+          
           <div className="flex-1 relative bg-[#DCDAD7] min-h-[500px]">
             {items.length === 0 ? (
               <div className="absolute inset-0 flex flex-col items-center justify-center p-12 text-center opacity-30">
                 <Box className="w-24 h-24 mb-6" />
                 <h3 className="text-2xl font-serif italic">No Data Loaded</h3>
-                <p className="max-w-xs text-sm mt-2">Upload a CSV file containing your item dimensions and weights to begin optimization.</p>
+                <p className="max-w-xs text-sm mt-2">Upload a CSV file with headers: Item_code, Carton_count, Length, Width, Height, Weight.</p>
               </div>
             ) : (
               <div className="w-full h-full">
@@ -369,7 +406,7 @@ export default function App() {
             )}
             
             {/* Overlay Stats */}
-            {results && (
+            {results && results.results[activeBinIndex] && (
               <div className="absolute bottom-6 left-6 flex gap-4">
                 <div className="bg-white/80 backdrop-blur-md border border-[#141414]/10 p-3 rounded-sm shadow-sm flex items-center gap-3">
                   <div className="p-2 bg-[#141414] text-[#E4E3E0] rounded-sm">
@@ -378,7 +415,7 @@ export default function App() {
                   <div>
                     <p className="text-[9px] uppercase font-bold opacity-50">Volume Used</p>
                     <p className="text-sm font-mono">
-                      {(results.packed.reduce((acc, i) => acc + (i.actualWidth * i.actualHeight * i.actualDepth), 0) / 1000000).toFixed(2)} m³
+                      {(results.results[activeBinIndex].packed.reduce((acc, i) => acc + (i.actualWidth * i.actualHeight * i.actualDepth), 0) / 1000000).toFixed(2)} m³
                     </p>
                   </div>
                 </div>
@@ -388,7 +425,7 @@ export default function App() {
                   </div>
                   <div>
                     <p className="text-[9px] uppercase font-bold opacity-50">Weight Load</p>
-                    <p className="text-sm font-mono">{results.totalWeight} kg</p>
+                    <p className="text-sm font-mono">{results.results[activeBinIndex].totalWeight} kg</p>
                   </div>
                 </div>
               </div>
@@ -401,6 +438,7 @@ export default function App() {
               <thead className="sticky top-0 bg-white border-b border-[#141414] z-10">
                 <tr>
                   <th className="p-3 text-[10px] uppercase font-mono opacity-50">Seq</th>
+                  <th className="p-3 text-[10px] uppercase font-mono opacity-50">Container</th>
                   <th className="p-3 text-[10px] uppercase font-mono opacity-50">Item Code</th>
                   <th className="p-3 text-[10px] uppercase font-mono opacity-50">Dimensions (WxHxD)</th>
                   <th className="p-3 text-[10px] uppercase font-mono opacity-50">Position (X,Y,Z)</th>
@@ -411,20 +449,24 @@ export default function App() {
               <tbody className="divide-y divide-[#141414]/5">
                 {results ? (
                   <>
-                    {results.packed.map((item, idx) => (
-                      <tr key={item.id} className="hover:bg-[#141414]/5 transition-colors">
-                        <td className="p-3 font-mono text-xs">{idx + 1}</td>
-                        <td className="p-3 font-medium text-xs">{item.name}</td>
-                        <td className="p-3 font-mono text-xs">{item.actualWidth}x{item.actualHeight}x{item.actualDepth}</td>
-                        <td className="p-3 font-mono text-xs">({item.x}, {item.y}, {item.z})</td>
-                        <td className="p-3 font-mono text-xs">{item.weight} kg</td>
-                        <td className="p-3">
-                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded-full text-[9px] font-bold uppercase">Packed</span>
-                        </td>
-                      </tr>
+                    {results.results.map((bin) => (
+                      bin.packed.map((item, idx) => (
+                        <tr key={item.id} className={`hover:bg-[#141414]/5 transition-colors ${results.results[activeBinIndex].binId === bin.binId ? 'bg-emerald-50/30' : ''}`}>
+                          <td className="p-3 font-mono text-xs">{idx + 1}</td>
+                          <td className="p-3 font-mono text-xs font-bold">{bin.binId}</td>
+                          <td className="p-3 font-medium text-xs">{item.name}</td>
+                          <td className="p-3 font-mono text-xs">{item.actualWidth}x{item.actualHeight}x{item.actualDepth}</td>
+                          <td className="p-3 font-mono text-xs">({item.x}, {item.y}, {item.z})</td>
+                          <td className="p-3 font-mono text-xs">{item.weight} kg</td>
+                          <td className="p-3">
+                            <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 rounded-full text-[9px] font-bold uppercase">Packed</span>
+                          </td>
+                        </tr>
+                      ))
                     ))}
                     {results.unpacked.map((item) => (
                       <tr key={item.id} className="bg-red-50/50 hover:bg-red-50 transition-colors">
+                        <td className="p-3 font-mono text-xs">-</td>
                         <td className="p-3 font-mono text-xs">-</td>
                         <td className="p-3 font-medium text-xs">{item.name}</td>
                         <td className="p-3 font-mono text-xs">{item.width}x{item.height}x{item.depth}</td>
@@ -440,6 +482,7 @@ export default function App() {
                   items.map((item, idx) => (
                     <tr key={item.id} className="opacity-50">
                       <td className="p-3 font-mono text-xs">{idx + 1}</td>
+                      <td className="p-3 font-mono text-xs">-</td>
                       <td className="p-3 font-medium text-xs">{item.name}</td>
                       <td className="p-3 font-mono text-xs">{item.width}x{item.height}x{item.depth}</td>
                       <td className="p-3 font-mono text-xs">-</td>
